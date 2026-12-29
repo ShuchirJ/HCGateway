@@ -16,7 +16,7 @@ import {requestNotifications} from 'react-native-permissions';
 import * as Sentry from '@sentry/react-native';
 import messaging from '@react-native-firebase/messaging';
 import {Notifications} from 'react-native-notifications';
-import { syncAll } from './syncPages';
+import { syncAll, rememberUnreadable } from './syncPages';
 import { storedFlag } from './storedFlag';
 import { refreshFailureEndsSession } from './session';
 import DateTimePicker, { DateType, useDefaultStyles } from 'react-native-ui-datepicker';
@@ -345,9 +345,14 @@ const runSync = async (customStartTime, customEndTime) => {
   };
   console.log(`Reading records from ${timeRangeFilter.startTime} to ${timeRangeFilter.endTime}`);
 
+  // Instants earlier syncs found unreadable: read around them, so they are
+  // not paid for again in failed read calls (Health Connect has a read quota).
+  const knownUnreadable = await get('unreadableRecords');
+
   const summary = await syncAll({
     recordTypes,
     timeRangeFilter,
+    knownUnreadable,
     readRecords,
     sendBatch: (recordType, batch) => axios.post(`${apiBase}/api/v2/sync/${recordType}`, {
       data: batch
@@ -376,7 +381,9 @@ const runSync = async (customStartTime, customEndTime) => {
     },
   });
 
-  console.log(`Sync finished: ${summary.sent}/${summary.read} records sent`);
+  await setObj('unreadableRecords', rememberUnreadable(knownUnreadable, summary.results));
+
+  console.log(`Sync finished: ${summary.sent}/${summary.read} records sent, ${summary.reads} read calls (${summary.failedReads} failed)`);
   summary.results.filter(r => r.error).forEach(r => console.log(`Sync error for ${r.recordType}: ${r.error.message}`));
 
   try {
