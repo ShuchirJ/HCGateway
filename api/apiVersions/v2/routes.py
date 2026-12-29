@@ -147,7 +147,6 @@ def revoke():
 
 @v2.post("/sync/<method>")
 def sync(method):
-    print(request.json)
     method = method[0].lower() + method[1:]
     if not method:
         return jsonify({'error': 'no method provided'}), 400
@@ -163,7 +162,6 @@ def sync(method):
     try: user = usrStore.find_one({'_id': userid})
     except InvalidId: return jsonify({'error': 'invalid user id'}), 400
 
-    print(user)
     hashed_password = user['password']
     key = base64.urlsafe_b64encode(hashed_password.encode("utf-8").ljust(32)[:32])
     fernet = Fernet(key)
@@ -198,10 +196,8 @@ def sync(method):
 
         # print(starttime, endtime)
         try:
-            print("creating")
             collection.insert_one({"_id": itemid, "id": itemid, 'data': encrypted, "app": item['metadata']['dataOrigin'], "start": starttime, "end": endtime})
         except:
-            print("updating")
             collection.update_one({"_id": itemid}, {"$set": 
                                                  {'data': encrypted, "app": item['metadata']['dataOrigin'], "start": starttime, "end": endtime}
                                                 })
