@@ -18,6 +18,7 @@ import messaging from '@react-native-firebase/messaging';
 import {Notifications} from 'react-native-notifications';
 import { syncAll } from './syncPages';
 import { storedFlag } from './storedFlag';
+import { refreshFailureEndsSession } from './session';
 import DateTimePicker, { DateType, useDefaultStyles } from 'react-native-ui-datepicker';
 
 
@@ -226,15 +227,15 @@ const askForPermissions = async () => {
   }
 };
 
+// Resolves to 'ok', 'refused', 'offline' or 'none' (no refresh token stored).
 const refreshTokenFunc = async () => {
   let refreshToken = await get('refreshToken');
-  if (!refreshToken) return;
+  if (!refreshToken) return 'none';
   try {
     let response = await axios.post(`${apiBase}/api/v2/refresh`, {
       refresh: refreshToken
     });
     if ('token' in response.data) {
-      console.log(response.data);
       await setPlain('login', response.data.token)
       login = response.data.token;
       await setPlain('refreshToken', response.data.refresh);
@@ -242,6 +243,7 @@ const refreshTokenFunc = async () => {
         type: 'success',
         text1: "Token refreshed successfully",
       })
+      return 'ok';
     }
     else {
       Toast.show({
@@ -251,6 +253,7 @@ const refreshTokenFunc = async () => {
       })
       login = null;
       delkey('login');
+      return 'refused';
     }
   }
 
@@ -260,9 +263,29 @@ const refreshTokenFunc = async () => {
       text1: "Token refresh failed",
       text2: err.message
     })
+    // Being offline is not a logout: keep the token and let the next refresh try again.
+    if (!refreshFailureEndsSession(err)) {
+      console.log(`Token refresh could not reach the server, keeping the session: ${err.message}`);
+      return 'offline';
+    }
+    console.log(`Token refresh refused by the server: ${err.message}`);
     login = null;
     delkey('login');
+    return 'refused';
   }
+}
+
+// The stored token, or a new one from the refresh token when the stored one is gone.
+// Earlier builds deleted the token whenever a refresh failed offline, which left the
+// app at the login screen with a refresh token that still worked.
+const restoreLogin = async () => {
+  const stored = await get('login');
+  if (stored) return stored;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, 10000));
+    if (await refreshTokenFunc() !== 'offline') break;
+  }
+  return login;
 }
 
 const sync = async (customStartTime, customEndTime) => {
@@ -280,6 +303,11 @@ const sync = async (customStartTime, customEndTime) => {
 }
 
 const runSync = async (customStartTime, customEndTime) => {
+  if (!login) await refreshTokenFunc();
+  if (!login) {
+    console.log("Not logged in, skipping this sync.");
+    return;
+  }
   const isInitialized = await initialize();
   console.log("Syncing data...");
   Toast.show({
@@ -426,7 +454,6 @@ export default Sentry.wrap(function App() {
     form.fcmToken = fcmToken;
     let response = await axios.post(`${apiBase}/api/v2/login`, form);
     if ('token' in response.data) {
-      console.log(response.data);
       await setPlain('login', response.data.token);
       login = response.data.token;
       await setPlain('refreshToken', response.data.refresh);
@@ -463,7 +490,7 @@ export default Sentry.wrap(function App() {
       console.log(status, settings)
     });
 
-    get('login')
+    restoreLogin()
     .then(res => {
       if (res) {
         login = res;
