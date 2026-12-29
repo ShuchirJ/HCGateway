@@ -738,9 +738,11 @@ export default Sentry.wrap(function App() {
           <View style={{ marginTop: 20 }}>
             <Button
               title="Logout"
-              onPress={() => {
-                delkey('login');
+              onPress={async () => {
                 login = null;
+                // The refresh token goes too, and before the screen changes:
+                // the login effect would otherwise use it to sign back in.
+                await Promise.all([delkey('login'), delkey('refreshToken')]);
                 Toast.show({
                   type: 'success',
                   text1: "Logged out successfully",
