@@ -17,6 +17,7 @@ import * as Sentry from '@sentry/react-native';
 import messaging from '@react-native-firebase/messaging';
 import {Notifications} from 'react-native-notifications';
 import { syncAll } from './syncPages';
+import { storedFlag } from './storedFlag';
 import DateTimePicker, { DateType, useDefaultStyles } from 'react-native-ui-datepicker';
 
 
@@ -137,9 +138,7 @@ get('lastSync')
 
 get('fullSyncMode')
 .then(res => {
-  if (res !== null) {
-    fullSyncMode = res === 'true';
-  }
+  fullSyncMode = storedFlag(res, fullSyncMode);
 })
 
 const askForPermissions = async () => {
