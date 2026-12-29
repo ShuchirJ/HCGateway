@@ -5,7 +5,6 @@ import {
   initialize,
   requestPermission,
   readRecords,
-  readRecord,
   insertRecords,
   deleteRecordsByUuids
 } from 'react-native-health-connect';
@@ -17,6 +16,9 @@ import {requestNotifications} from 'react-native-permissions';
 import * as Sentry from '@sentry/react-native';
 import messaging from '@react-native-firebase/messaging';
 import {Notifications} from 'react-native-notifications';
+import { syncAll, rememberUnreadable } from './syncPages';
+import { storedFlag } from './storedFlag';
+import { refreshFailureEndsSession } from './session';
 import DateTimePicker, { DateType, useDefaultStyles } from 'react-native-ui-datepicker';
 
 
@@ -95,6 +97,7 @@ let apiBase = 'https://api.hcgateway.shuchir.dev';
 let lastSync = null;
 let taskDelay = 7200 * 1000; // 2 hours
 let fullSyncMode = true; // Default to full 30-day sync
+let syncRunning = false; // a sync is one long chain of requests now; never run two at once
 
 Toast.show({
   type: 'info',
@@ -136,9 +139,7 @@ get('lastSync')
 
 get('fullSyncMode')
 .then(res => {
-  if (res !== null) {
-    fullSyncMode = res === 'true';
-  }
+  fullSyncMode = storedFlag(res, fullSyncMode);
 })
 
 const askForPermissions = async () => {
@@ -226,15 +227,15 @@ const askForPermissions = async () => {
   }
 };
 
+// Resolves to 'ok', 'refused', 'offline' or 'none' (no refresh token stored).
 const refreshTokenFunc = async () => {
   let refreshToken = await get('refreshToken');
-  if (!refreshToken) return;
+  if (!refreshToken) return 'none';
   try {
     let response = await axios.post(`${apiBase}/api/v2/refresh`, {
       refresh: refreshToken
     });
     if ('token' in response.data) {
-      console.log(response.data);
       await setPlain('login', response.data.token)
       login = response.data.token;
       await setPlain('refreshToken', response.data.refresh);
@@ -242,6 +243,7 @@ const refreshTokenFunc = async () => {
         type: 'success',
         text1: "Token refreshed successfully",
       })
+      return 'ok';
     }
     else {
       Toast.show({
@@ -251,6 +253,7 @@ const refreshTokenFunc = async () => {
       })
       login = null;
       delkey('login');
+      return 'refused';
     }
   }
 
@@ -260,16 +263,53 @@ const refreshTokenFunc = async () => {
       text1: "Token refresh failed",
       text2: err.message
     })
+    // Being offline is not a logout: keep the token and let the next refresh try again.
+    if (!refreshFailureEndsSession(err)) {
+      console.log(`Token refresh could not reach the server, keeping the session: ${err.message}`);
+      return 'offline';
+    }
+    console.log(`Token refresh refused by the server: ${err.message}`);
     login = null;
     delkey('login');
+    return 'refused';
   }
 }
 
+// The stored token, or a new one from the refresh token when the stored one is gone.
+// Earlier builds deleted the token whenever a refresh failed offline, which left the
+// app at the login screen with a refresh token that still worked.
+const restoreLogin = async () => {
+  const stored = await get('login');
+  if (stored) return stored;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, 10000));
+    if (await refreshTokenFunc() !== 'offline') break;
+  }
+  return login;
+}
+
 const sync = async (customStartTime, customEndTime) => {
+  if (syncRunning) {
+    console.log("Sync already running, skipping this one.");
+    return;
+  }
+  syncRunning = true;
+  try {
+    await runSync(customStartTime, customEndTime);
+  }
+  finally {
+    syncRunning = false;
+  }
+}
+
+const runSync = async (customStartTime, customEndTime) => {
+  if (!login) await refreshTokenFunc();
+  if (!login) {
+    console.log("Not logged in, skipping this sync.");
+    return;
+  }
   const isInitialized = await initialize();
   console.log("Syncing data...");
-  let numRecords = 0;
-  let numRecordsSynced = 0;
   Toast.show({
     type: 'info',
     text1: customStartTime ? "Syncing from custom time..." : "Syncing data...",
@@ -296,116 +336,67 @@ const sync = async (customStartTime, customEndTime) => {
 
   let recordTypes = ["ActiveCaloriesBurned", "BasalBodyTemperature", "BloodGlucose", "BloodPressure", "BasalMetabolicRate", "BodyFat", "BodyTemperature", "BoneMass", "CyclingPedalingCadence", "CervicalMucus", "ExerciseSession", "Distance", "ElevationGained", "FloorsClimbed", "HeartRate", "Height", "Hydration", "LeanBodyMass", "MenstruationFlow", "MenstruationPeriod", "Nutrition", "OvulationTest", "OxygenSaturation", "Power", "RespiratoryRate", "RestingHeartRate", "SleepSession", "Speed", "Steps", "StepsCadence", "TotalCaloriesBurned", "Vo2Max", "Weight", "WheelchairPushes"]; 
   
-  for (let i = 0; i < recordTypes.length; i++) {
-      let records;
+  // The time range must stay identical across the pages of one type, so the
+  // end of the window is fixed here, once, for the whole sync.
+  const timeRangeFilter = {
+    operator: "between",
+    startTime: startTime,
+    endTime: customEndTime ? customEndTime : currentTime
+  };
+  console.log(`Reading records from ${timeRangeFilter.startTime} to ${timeRangeFilter.endTime}`);
+
+  // Instants earlier syncs found unreadable: read around them, so they are
+  // not paid for again in failed read calls (Health Connect has a read quota).
+  const knownUnreadable = await get('unreadableRecords');
+
+  const summary = await syncAll({
+    recordTypes,
+    timeRangeFilter,
+    knownUnreadable,
+    readRecords,
+    sendBatch: (recordType, batch) => axios.post(`${apiBase}/api/v2/sync/${recordType}`, {
+      data: batch
+    }, {
+      headers: {
+        "Authorization": `Bearer ${login}`
+      },
+      timeout: 120000
+    }),
+    onProgress: ({ read, sent }) => {
       try {
-        console.log(`Reading records for ${recordTypes[i]} from ${startTime} to ${new Date().toISOString()}`);
-      records = await readRecords(recordTypes[i],
-        {
-          timeRangeFilter: {
-            operator: "between",
-            startTime: startTime,
-            endTime: customEndTime ? customEndTime : String(new Date().toISOString())
-          }
-        }
-      );
-
-      records = records.records;
-      }
-      catch (err) {
-        console.log(err)
-        continue;
-      }
-      console.log(recordTypes[i]);
-      numRecords += records.length;
-
-      if (['SleepSession', 'Speed', 'HeartRate'].includes(recordTypes[i])) {
-        console.log("INSIDE IF - ", recordTypes[i])
-        for (let j=0; j<records.length; j++) {
-          console.log("INSIDE FOR", j, recordTypes[i])
-          setTimeout(async () => {
-            try {
-              let record = await readRecord(recordTypes[i], records[j].metadata.id);
-              await axios.post(`${apiBase}/api/v2/sync/${recordTypes[i]}`, {
-                data: record
-              }, {
-                headers: {
-                  "Authorization": `Bearer ${login}`
-                }
-              })
-            }
-            catch (err) {
-              console.log(err)
-            }
-
-            numRecordsSynced += 1;
-            try {
-            ReactNativeForegroundService.update({
-              id: 1244,
-              title: 'HCGateway Sync Progress',
-              message: `HCGateway is currently syncing... [${numRecordsSynced}/${numRecords}]`,
-              icon: 'ic_launcher',
-              setOnlyAlertOnce: true,
-              color: '#000000',
-              progress: {
-                max: numRecords,
-                curr: numRecordsSynced,
-              }
-            })
-
-            if (numRecordsSynced == numRecords) {
-              ReactNativeForegroundService.update({
-                id: 1244,
-                title: 'HCGateway Sync Progress',
-                message: `HCGateway is working in the background to sync your data.`,
-                icon: 'ic_launcher',
-                setOnlyAlertOnce: true,
-                color: '#000000',
-              })
-            }
-            }
-            catch {}
-          }, j*3000)
-        }
-      }
-
-      else {
-        await axios.post(`${apiBase}/api/v2/sync/${recordTypes[i]}`, {
-          data: records
-        }, {
-          headers: {
-            "Authorization": `Bearer ${login}`
-          }
-        });
-        numRecordsSynced += records.length;
-        try {
         ReactNativeForegroundService.update({
           id: 1244,
           title: 'HCGateway Sync Progress',
-          message: `HCGateway is currently syncing... [${numRecordsSynced}/${numRecords}]`,
+          message: `HCGateway is currently syncing... [${sent}/${read}]`,
           icon: 'ic_launcher',
           setOnlyAlertOnce: true,
           color: '#000000',
           progress: {
-            max: numRecords,
-            curr: numRecordsSynced,
+            max: read,
+            curr: sent,
           }
         })
-
-        if (numRecordsSynced == numRecords) {
-          ReactNativeForegroundService.update({
-            id: 1244,
-            title: 'HCGateway Sync Progress',
-            message: `HCGateway is working in the background to sync your data.`,
-            icon: 'ic_launcher',
-            setOnlyAlertOnce: true,
-            color: '#000000',
-          })
-        }
-        }
-        catch {}
       }
+      catch {}
+    },
+  });
+
+  await setObj('unreadableRecords', rememberUnreadable(knownUnreadable, summary.results));
+
+  console.log(`Sync finished: ${summary.sent}/${summary.read} records sent, ${summary.reads} read calls (${summary.failedReads} failed)`);
+  summary.results.filter(r => r.error).forEach(r => console.log(`Sync error for ${r.recordType}: ${r.error.message}`));
+
+  try {
+    ReactNativeForegroundService.update({
+      id: 1244,
+      title: 'HCGateway Sync Progress',
+      message: `HCGateway is working in the background to sync your data.`,
+      icon: 'ic_launcher',
+      setOnlyAlertOnce: true,
+      color: '#000000',
+    })
   }
+  catch {}
 }
 
 const handlePush = async (message) => {
@@ -470,7 +461,6 @@ export default Sentry.wrap(function App() {
     form.fcmToken = fcmToken;
     let response = await axios.post(`${apiBase}/api/v2/login`, form);
     if ('token' in response.data) {
-      console.log(response.data);
       await setPlain('login', response.data.token);
       login = response.data.token;
       await setPlain('refreshToken', response.data.refresh);
@@ -507,7 +497,7 @@ export default Sentry.wrap(function App() {
       console.log(status, settings)
     });
 
-    get('login')
+    restoreLogin()
     .then(res => {
       if (res) {
         login = res;
@@ -748,9 +738,11 @@ export default Sentry.wrap(function App() {
           <View style={{ marginTop: 20 }}>
             <Button
               title="Logout"
-              onPress={() => {
-                delkey('login');
+              onPress={async () => {
                 login = null;
+                // The refresh token goes too, and before the screen changes:
+                // the login effect would otherwise use it to sign back in.
+                await Promise.all([delkey('login'), delkey('refreshToken')]);
                 Toast.show({
                   type: 'success',
                   text1: "Logged out successfully",
